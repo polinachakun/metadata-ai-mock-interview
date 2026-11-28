@@ -1,14 +1,18 @@
 package com.metalite;
 
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+
 import com.metalite.Errors.ConflictException;
 import com.metalite.Errors.NotFoundException;
 import com.metalite.Errors.PermissionDeniedException;
-
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.concurrent.atomic.AtomicLong;
+import com.metalite.Errors.ValidationException;
 
 /**
  * In-memory metadata service: a file tree with sharing, metadata templates,
@@ -22,6 +26,10 @@ public class MetadataService {
     private final Map<Long, Map<String, Role>> grants = new HashMap<>();
     /** itemId -> (templateKey -> instance) */
     private final Map<Long, Map<String, MetadataInstance>> metadata = new HashMap<>();
+    /** templateKey -> ids of items that have their own instance of it */
+    private final Map<String, Set<Long>> itemsByTemplate = new HashMap<>();
+    /** folderId -> template keys that cascade from that folder */
+    private final Map<Long, Set<String>> cascades = new HashMap<>();
     private final AtomicLong ids = new AtomicLong(1);
 
     // ------------------------------------------------------------- tree
@@ -109,6 +117,7 @@ public class MetadataService {
         }
         MetadataInstance inst = new MetadataInstance(templateKey, values, 1);
         onItem.put(templateKey, inst);
+        itemsByTemplate.computeIfAbsent(templateKey, k -> new HashSet<>()).add(itemId);
         return inst;
     }
 
@@ -130,15 +139,26 @@ public class MetadataService {
         changes.forEach((k, v) -> {
             if (v == null) merged.remove(k); else merged.put(k, v);
         });
-        MetadataInstance updated = new MetadataInstance(templateKey, merged, current.version());
+        MetadataInstance updated = new MetadataInstance(templateKey, merged, current.version() + 1);
         metadata.get(itemId).put(templateKey, updated);
         return updated;
     }
 
-    /** Read an item's own instance of a template. Requires VIEWER. */
+    /**
+     * Read the instance of a template that is in effect on an item: its own if it
+     * has one, otherwise that of the nearest ancestor folder with cascade enabled
+     * for the template. Requires VIEWER on the item only, not on that ancestor.
+     */
     public MetadataInstance getMetadata(String userId, long itemId, String templateKey) {
-        require(itemId, userId, Role.VIEWER);
-        return instance(itemId, templateKey);
+        Item item = require(itemId, userId, Role.VIEWER);
+        MetadataInstance own = metadata.getOrDefault(itemId, Map.of()).get(templateKey);
+        if (own != null) return own;
+        for (Long cur = item.parentId(); cur != null; cur = items.get(cur).parentId()) {
+            if (cascades.getOrDefault(cur, Set.of()).contains(templateKey)) {
+                return instance(cur, templateKey);
+            }
+        }
+        throw new NotFoundException(templateKey + " on item " + itemId);
     }
 
     private MetadataInstance instance(long itemId, String templateKey) {
@@ -147,29 +167,49 @@ public class MetadataService {
         return inst;
     }
 
+    /**
+     * Let items below a folder inherit the folder's instance of a template.
+     * Only the owner can enable it, and the folder must already have an instance.
+     * Enabling it again changes nothing. Inherited values are resolved on read by
+     * getMetadata; query and updateMetadata only see an item's own instance.
+     */
+    public void enableCascade(String userId, long folderId, String templateKey) {
+        Item folder = require(folderId, userId, Role.OWNER);
+        if (!folder.isFolder()) throw new IllegalArgumentException("not a folder: " + folderId);
+        template(templateKey);
+        instance(folderId, templateKey);
+        cascades.computeIfAbsent(folderId, k -> new HashSet<>()).add(templateKey);
+    }
+
     // -------------------------------------------------------------- query
     /**
-     * Ids of items the user can view that have an instance of the template
-     * matching ALL filters, sorted by id.
+     * Ids of items the user can view that have their own instance of the template
+     * matching ALL filters, sorted by id. Cascaded values are not included.
      */
     public List<Long> query(String userId, String templateKey, List<Filter> filters) {
-        template(templateKey);
+        Template t = template(templateKey);
+        Map<String, FieldType> types = new HashMap<>();
+        for (Filter f : filters) {
+            Field field = t.field(f.field())
+                    .orElseThrow(() -> new ValidationException("unknown field " + f.field()));
+            Validator.checkType(field, f.value());
+            types.put(field.key(), field.type());
+        }
         List<Long> result = new ArrayList<>();
-        for (Map.Entry<Long, Map<String, MetadataInstance>> e : metadata.entrySet()) {
-            MetadataInstance inst = e.getValue().get(templateKey);
-            if (inst == null || !matches(inst, filters)) continue;
-            Role r = effectiveRole(e.getKey(), userId);
-            if (r != null) result.add(e.getKey());
+        for (long itemId : itemsByTemplate.getOrDefault(templateKey, Set.of())) {
+            if (!matches(types, instance(itemId, templateKey), filters)) continue;
+            if (effectiveRole(itemId, userId) != null) result.add(itemId);
         }
         result.sort(null);
         return result;
     }
 
-    private static boolean matches(MetadataInstance inst, List<Filter> filters) {
+    private static boolean matches(Map<String, FieldType> types, MetadataInstance inst,
+                                   List<Filter> filters) {
         for (Filter f : filters) {
             String v = inst.values().get(f.field());
             if (v == null) return false;
-            int cmp = v.compareTo(f.value());
+            int cmp = compare(types.get(f.field()), v, f.value());
             boolean ok = switch (f.op()) {
                 case EQ -> cmp == 0;
                 case GT -> cmp > 0;
@@ -178,5 +218,13 @@ public class MetadataService {
             if (!ok) return false;
         }
         return true;
+    }
+
+    private static int compare(FieldType type, String a, String b) {
+        return switch (type) {
+            case FLOAT -> Double.compare(Double.parseDouble(a), Double.parseDouble(b));
+            case DATE -> LocalDate.parse(a).compareTo(LocalDate.parse(b));
+            case STRING, ENUM -> a.compareTo(b);
+        };
     }
 }

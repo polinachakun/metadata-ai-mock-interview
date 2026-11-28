@@ -1,10 +1,10 @@
 package com.metalite;
 
-import com.metalite.Errors.ValidationException;
-
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.util.Map;
+
+import com.metalite.Errors.ValidationException;
 
 /** Checks metadata values against a template. */
 final class Validator {
@@ -19,7 +19,13 @@ final class Validator {
         for (Map.Entry<String, String> e : values.entrySet()) {
             Field f = t.field(e.getKey())
                     .orElseThrow(() -> new ValidationException("unknown field " + e.getKey()));
+            if (e.getValue() == null) throw new ValidationException("null value for " + f.key());
             checkType(f, e.getValue());
+        }
+        for (Field f : t.fields()) {
+            if (f.required() && values.get(f.key()) == null) {
+                throw new ValidationException("missing required field " + f.key());
+            }
         }
     }
 
