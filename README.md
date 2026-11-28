@@ -41,3 +41,33 @@ and talk through what you're doing.
    which exceptions are thrown. Add tests.
 3. **If time allows:** `query` gets slow when there are many items with
    metadata. Take a look and suggest or implement an improvement.
+
+---
+
+## Feature practice (branch `features`)
+
+This branch starts from the solution: all bugs are fixed and all tests pass.
+Product wants three new features. For each one, **decide and explain** the
+open questions before you write code, and add tests.
+
+1. **Remove metadata.** Add
+   `void deleteMetadata(String userId, long itemId, String templateKey)`.
+   It removes the item's own instance of the template.
+   Decide: who may delete it, what happens if the item has no instance, what
+   happens to files that were inheriting it through cascade, and how this
+   interacts with `query`.
+
+2. **Paginated query.** Large customers get thousands of results. Add
+   `Page query(String userId, String templateKey, List<Filter> filters, int limit, String cursor)`,
+   where `Page` holds a list of item ids and a `nextCursor` (null on the last
+   page). Passing `cursor = null` returns the first page.
+   Decide: what the cursor contains, what a valid `limit` is, whether results
+   stay stable if items are added or changed between pages, and how an invalid
+   cursor is reported. Keep the old `query` working.
+
+3. **Evolve a template.** Admins need to change templates that are already in
+   use. Add `void addField(String templateKey, Field field)` and
+   `void removeField(String templateKey, String fieldKey)`.
+   Decide: what happens to existing instances when you add a **required**
+   field, and what happens to stored values and to queries on a removed field.
+   Note that `Template` is currently an immutable record.
